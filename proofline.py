@@ -25,7 +25,16 @@ PATTERNS = [
     ("private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----(?:(?!-----BEGIN).)*?-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----", re.S)),
     # Truncated block: header + base64 body lines, END marker lost.
     ("private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[ \t]*\r?\n(?:[A-Za-z0-9+/=]{16,}[ \t]*\r?\n?)+")),
-    ("aws_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("aws_key", re.compile(r"\b(?i:AKIA|ASIA)(?=[0-9A-Za-z]*\d)[0-9A-Za-z]{16}\b")),
+    # Multi-word passphrase after an explicit password/passphrase label:
+    # redact to end of line unless it reads as policy prose.
+    ("kv_secret", re.compile(r"(?i)\b(?:password|passphrase)\s*[:=]\s*(?P<v>(?!(?:minimum|must|required|policy)\b)[A-Za-z]+(?: [A-Za-z]+){2,})\s*$", re.M)),
+    ("kv_secret", re.compile(r"(?i)\b(?:" + _STRONG_KEYS + r")\s+is\s+(?P<v>[^\s]{4,})")),
+    ("digest_response", re.compile(r"(?i)\bresponse\s*=\s*\"(?P<v>[0-9a-f]{16,})\"")),
+    ("cli_credential", re.compile(r"(?i)\bsshpass\s+-p\s+(?P<v>[^\s]{4,})")),
+    ("email", re.compile(r"\b[A-Za-z0-9._%+-]+\s*(?:\[at\]|\(at\)|\{at\})\s*[A-Za-z0-9.-]+\s*(?:\[dot\]|\(dot\)|\{dot\}|\.)\s*[A-Za-z]{2,}\b", re.I)),
+    ("dob", re.compile(r"(?i)\b(?:dob|date[_ ]of[_ ]birth)\s*[:=]?\s*(?P<v>\d{1,4}[-/]\d{1,2}[-/]\d{1,4})")),
+    ("bank_routing", re.compile(r"(?i)\b(?:routing(?:[_ ]number)?|aba)\s*[:=#]?\s*(?P<v>\d{9})\b")),
     ("provider_token", re.compile(
         r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{20,}|"
         r"xox[baprs]-[A-Za-z0-9-]{10,}|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|"
@@ -44,6 +53,7 @@ PATTERNS = [
     ("iban", re.compile(r"\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,3})?\b")),
     ("card", re.compile(r"\b(?:\d[ -]?){12,18}\d\b")),
     ("phone", re.compile(r"(?<!\d)(?:\+?1[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}(?!\d)")),
+    ("phone", re.compile(r"(?<!\d)\+\d{1,3}[\s.-]\d{2,4}[\s.-]\d{3,4}[\s.-]\d{4}(?!\d)")),
     ("ipv6", re.compile(r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![0-9A-Fa-f:])")),
     ("ipv4", re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")),
 ]
@@ -93,7 +103,8 @@ def find_redactions(text):
                 digits = re.sub(r"\D", "", value)
                 if not (13 <= len(digits) <= 19 and luhn_ok(digits)):
                     continue
-            if typ == "kv_secret" and value.lower() in ("null", "true", "false", "none"):
+            if typ == "kv_secret" and value.lower() in ("null", "true", "false", "none",
+                    "minimum", "policy", "required", "must", "reset", "expired"):
                 continue
             if typ == "iban":
                 compact = value.replace(" ", "")
@@ -150,6 +161,7 @@ def verify(redacted, receipt):
         return False, "malformed receipt"
     if receipt.get("output_sha256") != sha(redacted):
         return False, "output hash mismatch: redacted text was altered"
+    placeholders = set(re.findall(r"\[REDACTED:[a-z0-9_]+#\d+\]", redacted))
     prev = "0" * 64
     for i, e in enumerate(receipt["entries"]):
         if not isinstance(e, dict) or set(e) != _ENTRY_KEYS:
@@ -159,7 +171,7 @@ def verify(redacted, receipt):
         body = {k: e[k] for k in ("i", "type", "line", "col", "len", "value_sha256", "prev")}
         if sha(json.dumps(body, sort_keys=True)) != e["chain"]:
             return False, f"entry {i} was altered"
-        if f"[REDACTED:{e['type']}#{i}]" not in redacted:
+        if f"[REDACTED:{e['type']}#{i}]" not in placeholders:
             return False, f"placeholder for entry {i} missing from output"
         prev = e["chain"]
     if receipt.get("head") != prev or receipt.get("count") != len(receipt["entries"]):
