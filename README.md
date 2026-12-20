@@ -1,26 +1,34 @@
 # Proofline
 
-A log redactor that proves what it removed. Feed it messy logs; it redacts
-secrets and PII and emits a **hash-chained receipt** — for every redaction,
-its type, line, column, and a SHA-256 of the removed value (never the value
-itself). Anyone can verify the chain and confirm the receipt and the redacted
-log were not altered after the fact. Redaction you can audit.
+**A log redactor that proves what it removed.**
+
+Feed it messy logs. It redacts secrets and PII, and emits a
+**hash-chained receipt**: for every redaction, its type, line, column,
+and a SHA-256 of the removed value — never the value itself. Anyone
+can verify the receipt against the redacted log and confirm neither
+was altered after the fact. Redaction you can audit.
 
 **Discipline:** Precision (Code Olympics Winter Championship, Dec 18–21, 2026)
 **Team:** bored penguien — Treyvon Pattillo (solo)
+**Requirements:** Python 3.8+, standard library only, no install step.
 
 ## 30-second demo
 
 ```bash
 python3 proofline.py redact examples/demo.log --receipt receipt.json > safe.log
 cat safe.log
+# 2026-12-18 INFO user [REDACTED:email#0] password=[REDACTED:kv_secret#1] card [REDACTED:card#2]
+# 2026-12-18 INFO normal log line status=200 req=550e8400-e29b-41d4-a716-446655440000
+# 2026-12-18 WARN Authorization: [REDACTED:kv_secret#3]
 python3 proofline.py verify safe.log receipt.json
 # ok: 4 redactions, chain intact
 ```
 
-Tamper with `safe.log` or delete a receipt entry and `verify` fails loudly
-with the reason and a non-zero exit code. Wrong input (missing file,
-malformed receipt JSON) also fails cleanly — no tracebacks.
+Now tamper: edit one character of `safe.log`, delete a receipt entry,
+or change any receipt field — `verify` fails loudly on stderr with the
+reason and exit code 1. Wrong input (missing file, malformed receipt
+JSON, duplicate JSON keys) also fails cleanly, naming the file. No
+tracebacks, ever.
 
 ## Test (one command)
 
@@ -28,25 +36,111 @@ malformed receipt JSON) also fails cleanly — no tracebacks.
 python3 -m unittest discover -s tests -v
 ```
 
-73 tests, stdlib only, no install step. Python 3.8+.
+164 tests: unit, eight hostile-input batteries, and seeded property /
+mutation fuzzing. Every claim in this README is backed by a test named
+in the edge-case table below.
+
+## CLI reference
+
+```bash
+proofline.py redact INPUT [-o OUTPUT] [--receipt PATH]
+proofline.py verify REDACTED RECEIPT
+proofline.py --help | redact --help | verify --help | --version
+```
+
+- `INPUT` / `REDACTED` / `RECEIPT` accept `-` for stdin (verify: not
+  both at once). Redacted output defaults to stdout, so piping works:
+  `cat app.log | proofline.py redact - --receipt r.json > safe.log`,
+  then `proofline.py verify - r.json < safe.log`.
+- `--receipt -` writes the receipt JSON to stderr, keeping stdout a
+  clean pipe. The redaction count summary also goes to stderr.
+- Output/receipt paths that would overwrite the input (or each other)
+  are refused, not clobbered.
+- **Exit codes:** `0` ok · `1` verification or input failure (reason on
+  stderr) · `2` usage error (argparse).
+
+## How the receipt works
+
+```json
+{
+  "tool": "proofline", "version": 2, "count": 4,
+  "placeholder_tag": "REDACTED",
+  "input_sha256": "74369f58…", "output_sha256": "ac110ac9…",
+  "entries": [
+    {"i": 0, "type": "email", "line": 1, "col": 22, "len": 15,
+     "value_sha256": "5ff860bf…", "prev": "0000…", "chain": "02d359ef…"}
+  ],
+  "head": "944d4be1…"
+}
+```
+
+- Each entry's `chain` hashes the entry plus the previous entry's
+  chain, so dropping, reordering, or editing an entry breaks verify.
+- `head` hashes the final chain **together with** `input_sha256`,
+  `output_sha256`, `count`, and `placeholder_tag` — mutating *any*
+  receipt field is detected (battery v7 mutation-fuzzes 300 receipt
+  byte-flips; none forge, none raise). Version 1 receipts still verify
+  read-only, with their known weakness: v1 did not bind
+  `input_sha256`.
+- Placeholders are `[REDACTED:type#n]` and map 1:1 to entries. If the
+  input already contains placeholder-shaped text, the tag escalates
+  (`REDACTED2`, …) and is recorded as `placeholder_tag`, so
+  pre-existing text can never collide with real placeholders and
+  re-redacting redacted output is byte-identical and self-verifies.
+- Receipts contain hashes only, so a receipt is safe to hand to an
+  auditor. What verify **cannot** do: there is no signing key, so
+  anyone can forge a self-consistent output+receipt pair from scratch.
+  Verify proves the pair was not altered *after* redaction, not who
+  produced it. Proving the input hash likewise needs the original.
 
 ## What it catches
 
-Private-key blocks (incl. PGP and truncated blocks), AWS access keys
-(incl. lowercased), prefixed provider tokens (GitHub, Slack, Stripe,
-Google, npm, OpenAI), JWTs, Bearer/Token/Basic/Digest auth,
-`api_key=` / `password=` / `secret=` style pairs (quoted values with
-spaces, multi-word passphrases, `secret is …`, XML tags, cookies, URL
-query/fragment, URL-encoded separators), URL and CLI credentials
-(`curl -u`, `mysql -p`, `sshpass -p`), emails (incl. `bob [at] example
-[dot] com`), SSNs, Luhn-valid card numbers, mod-97-valid IBANs, phone
-numbers (US + international), labelled dates of birth and bank routing
-numbers, IPv4/IPv6. Checksum-invalid cards/IBANs and ordinary log lines
-(timestamps, git SHAs, UUIDs, MACs, versions, order numbers, policy
-prose) are left alone — a normal-log corpus test proves it. Zero-width
-characters, Cyrillic homoglyphs and fullwidth forms cannot smuggle a key
-name past detection. Overlapping matches resolve to one redaction;
-placeholders are `[REDACTED:type#n]` and map 1:1 to receipt entries.
+- **Keys & tokens:** private-key blocks (incl. PGP, truncated),
+  AWS/Azure/GCP cloud keys (AccountKey, SAS `sig=`, presigned-URL
+  signatures, `private_key_id`, `ya29.` OAuth), 20+ prefixed provider
+  tokens (GitHub, Slack, Stripe, Google, npm, OpenAI, Anthropic,
+  Telegram, Discord, SendGrid, GitLab, HuggingFace, Shopify, Twilio,
+  DigitalOcean, Notion, Docker, PyPI, Mailgun, Facebook, Linear,
+  Supabase, Groq, xAI, Cloudflare `cfk_`/`cfut_`/`cfat_`, Resend,
+  Square, Flutterwave, Perplexity, Databricks, Vercel, age secret
+  keys, Ansible Vault), the generic `slug_live_...`/`slug_prod_...`
+  convention (publishable `pk_`/`sb_publishable_` keys are public
+  by design and stay), JWTs and 5-part JWEs, Bearer/Token/Basic/
+  Digest auth, OAuth callback `code=`, password hashes
+  (bcrypt/argon2/crypt/htpasswd), Cloudflare/Heroku labelled values.
+- **Labelled secrets:** `api_key=` / `password=` / `secret=` pairs —
+  quoted values with spaces, multi-word passphrases, `secret is …`,
+  XML tags, cookies, URL query/fragment, URL-encoded separators,
+  split-line values (next line, YAML block scalar, anchor/tag,
+  backslash continuation), `password=Bearer …` as one secret. URL and
+  CLI credentials (`curl -u`, `mysql -p`, `sshpass -p`, `redis-cli -a`).
+- **PII:** emails (incl. `bob [at] example [dot] com`), SSNs,
+  Luhn-valid cards, mod-97-valid IBANs, phones (US + international),
+  labelled DOB / bank routing / IDs (passport, driver licence, MRN,
+  patient/member/policy, national insurance, NHS, SIN, Aadhaar, EIN,
+  bank account, VIN, IMEI), OTP/recovery codes, labelled CVV/PIN, labelled coordinates
+  and home address, IPv4/IPv6.
+- **Crypto:** BTC/LTC bech32 + base58check, ETH, XRP, DOGE, labelled
+  Solana, xprv/WIF, labelled seed phrases — checksum-validated, so
+  random base58/bech32 strings and public tx hashes stay.
+- **Formats:** YAML, TOML, INI/properties, env/`export`, Dockerfile
+  `ENV`, Kubernetes Secret YAML, Terraform defaults, HTML password
+  inputs, netrc, connection strings, Kubernetes env name/value
+  pairs, triple-quoted values; JSON lines, logfmt, syslog,
+  nginx/apache, Java/Go/Node stack traces.
+- **Encoded layers:** a base64/hex blob whose decoded form contains a
+  secret is redacted whole (double-encoding included); benign blobs
+  (images, SHA/checksum hex) are kept.
+- **Smuggling:** zero-width characters, Cyrillic homoglyphs, fullwidth
+  forms, bidi/RTL controls, combining accents, control characters,
+  ANSI escapes, HTML entities (`pass&#119;ord=`), string escapes
+  (`pass\u0077ord=`) and shell continuations cannot hide a key name —
+  detection runs on a normalised view mapped back to original spans,
+  so hashes always cover the original bytes.
+- **Left alone on purpose:** checksum-invalid cards/IBANs and ordinary
+  log lines (timestamps, git SHAs, UUIDs, MACs, versions, order
+  numbers, policy prose) — normal/ambiguous corpora tests prove
+  byte-identical output. Overlapping matches resolve to one redaction.
 
 ## Edge cases, named
 
@@ -63,7 +157,26 @@ placeholders are `[REDACTED:type#n]` and map 1:1 to receipt entries.
 | Normal log corpus (15 lines) | Byte-identical output | test_hostile4 |
 | Malformed / tampered receipt | Clean failure, reason given, exit 1 | test_hostile4 |
 | Receipt entry dropped / reordered | Chain breaks, verify fails | test_hostile4 |
-| Large file | 2.24 MB, 40,000 redactions: redact 6.6 s, verify 0.65 s (measured) | manual, Dec 18 |
+| Arbitrary garbage (30 seeded fuzz corpora) | Never crashes; deterministic, idempotent, self-verifies; any 1-char tamper fails | test_properties |
+| Re-redacting redacted output | Byte-identical, second receipt verifies | test_properties, test_hostile7 |
+| Large file | 2.7 MB normal log ~3 s; 40,000 redactions ~3 s (measured Dec 18, trigger-gated patterns + normalise fast path) | test_hostile5 |
+| Cloud / provider / crypto breadth | Azure/GCP keys, 20+ provider prefixes, checksum-validated wallets | test_hostile5 |
+| Labelled PII vs prose | `patient id: P-987654` redacted; `patient id required` kept | test_hostile5 |
+| Ambiguous corpus | tx hashes, ssh public keys, meeting codes, lat/lon log lines kept | test_hostile5 |
+| Split-line labelled secret | Value on next line, YAML block scalar, anchor/tag, backslash continuation all redacted | test_hostile6 |
+| Encoded secret | Base64/hex (incl. double-base64, k8s Secret data) redacted; benign image/hash blobs kept | test_hostile6 |
+| Config formats | YAML/TOML/INI/env/Dockerfile/k8s/Terraform/HTML/netrc covered; benign config corpus byte-identical | test_hostile6 |
+| Log formats | JSON lines, logfmt, syslog, nginx, stack traces; `using password: YES` kept as prose | test_hostile6 |
+| Unicode smuggling | Bidi overrides, format controls, combining accents, NUL, ANSI escapes normalised for detection | test_hostile6 |
+| Receipt strictness | Unknown keys, wrong types, placeholder-count mismatch, duplicate JSON keys all fail; verify never raises | test_hostile6, test_hostile7 |
+| Placeholder collision | Pre-existing `[REDACTED:…]` text untouched; tag escalates, self-verify holds | test_hostile7 |
+| Receipt forgery | Every field mutation + 300 byte-flip fuzz cases fail; head binds all fields | test_hostile7 |
+| Overlapping secrets | `password=Bearer …` one redaction; URL/JWT/kv overlaps leak nothing | test_hostile7 |
+| Order independence | Shuffling log lines yields the same redaction set; deterministic | test_hostile7 |
+| New provider prefixes / publishable kept | Cloudflare/Supabase-secret/Resend/Square/age/Ansible shapes redacted; `pk_live_`, `sb_publishable_`, age public keys kept; generic `slug_live_` caught, ordinary env IDs kept | test_hostile8 |
+| Labelled short codes | `cvv: 123`, `PIN: 9876`, `OTP is ...`, `seed: ...`, `SSHPASS=`, k8s name/value pair redacted; label prose kept | test_hostile8 |
+| Encoded key names / lowercase IBAN | HTML-entity and unicode/hex escapes normalised; lowercase IBAN mod-97 validated | test_hostile8 |
+| Judge CLI | `--help` examples/exit codes, stderr failures naming the file, same-path clobber refused, stdin/stdout piping | test_hostile7 |
 
 ## Known limitations (deliberate tradeoffs)
 
@@ -71,25 +184,39 @@ placeholders are `[REDACTED:type#n]` and map 1:1 to receipt entries.
   Precision, false positives on normal logs cost as much as leaks, and
   unlabelled blobs are usually SHAs, UUIDs or request IDs.
 - Secrets split across lines without quotes or a label, and fully
-  obfuscated values (`p a s s w o r d`), are missed.
-- A pre-existing `[REDACTED:…]` placeholder in the original log is
-  indistinguishable from a real one; the output hash still catches
-  tampering after redaction.
-- The receipt proves the redacted output and the redaction list were not
-  altered; proving the *input* hash needs the original file.
+  obfuscated values (`p a s s w o r d`), are missed. Labelled
+  split-line values (next line, YAML block, continuation) are caught.
+- Encoded blobs are only flagged when the decoded form contains a
+  recognisable secret; base64 of a bare unlabelled secret, triple
+  encoding, and single blobs over 2 MB are missed.
+- Unlabelled Solana addresses and unlabelled lat/lon pairs are kept
+  (indistinguishable from ordinary IDs / map log lines); labelled
+  forms are redacted.
+- No signing key: anyone can forge a self-consistent pair from
+  scratch (see "How the receipt works"). The receipt proves
+  non-alteration after redaction, not authorship.
+- Version 1 receipts verify read-only; v1 did not bind
+  `input_sha256`, so that one field could be edited undetected in a
+  v1 receipt. New receipts are v2.
 
 ## Design decisions
 
-- **Receipts never contain values** — only hashes, so the receipt itself
-  is safe to share with auditors.
-- **Hash chain** — each entry hashes the previous entry's chain value, so
-  dropping, reordering, or editing an entry breaks verification.
-- **Stdlib only, hostile-input first** — detection runs on a normalised
-  view mapped back to original spans, so hashes always cover the
-  original bytes. Test files: `tests/test_proofline.py`,
-  `tests/test_hostile.py`, `tests/test_hostile3.py`,
-  `tests/test_hostile4.py`. All fixture secrets are dummy values invented
-  for the tests; no real credentials are in this repository.
+- **Receipts never contain values** — only hashes, so the receipt
+  itself is safe to share with auditors.
+- **Hash chain + bound head** — each entry hashes the previous
+  entry's chain value, and the head hashes every top-level field, so
+  dropping, reordering, or editing anything breaks verification.
+- **Collision-proof placeholders** — the tag escalates past any
+  placeholder-shaped text already in the log.
+- **Stdlib only, hostile-input first** — one file, no dependencies,
+  detection on a normalised view mapped back to original spans.
+  Test files: `tests/test_proofline.py`, `tests/test_hostile.py`,
+  `tests/test_hostile3.py`, `tests/test_hostile4.py`,
+  `tests/test_properties.py`, `tests/test_hostile5.py`,
+  `tests/test_hostile6.py`, `tests/test_hostile7.py`,
+  `tests/test_hostile8.py`. All fixture
+  secrets are dummy values invented for the tests; no real
+  credentials are in this repository.
 
 ## AI use disclosure
 
