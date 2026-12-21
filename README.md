@@ -8,6 +8,8 @@ and a SHA-256 of the removed value — never the value itself. Anyone
 can verify the receipt against the redacted log and confirm neither
 was altered after the fact. Redaction you can audit.
 
+**[Live demo](demo.html)** · **177 tests** · Test: `python3 -m unittest discover -s tests -v`
+
 **Discipline:** Precision (Code Olympics Winter Championship, Dec 18–21, 2026)
 **Team:** bored penguien — Treyvon Pattillo (solo)
 **Requirements:** Python 3.8+, standard library only, no install step.
@@ -36,7 +38,7 @@ tracebacks, ever.
 python3 -m unittest discover -s tests -v
 ```
 
-164 tests: unit, eight hostile-input batteries, and seeded property /
+177 tests: unit, nine hostile-input batteries, and seeded property /
 mutation fuzzing. Every claim in this README is backed by a test named
 in the edge-case table below.
 
@@ -102,8 +104,12 @@ proofline.py --help | redact --help | verify --help | --version
   Telegram, Discord, SendGrid, GitLab, HuggingFace, Shopify, Twilio,
   DigitalOcean, Notion, Docker, PyPI, Mailgun, Facebook, Linear,
   Supabase, Groq, xAI, Cloudflare `cfk_`/`cfut_`/`cfat_`, Resend,
-  Square, Flutterwave, Perplexity, Databricks, Vercel, age secret
-  keys, Ansible Vault), the generic `slug_live_...`/`slug_prod_...`
+  Square (incl. `sq0csp-`), Flutterwave, Perplexity, Databricks, Vercel, age secret
+  keys, Ansible Vault), Slack/Discord webhook URLs (secret whole),
+  any Authorization scheme (Negotiate/NTLM/AWS4 + `Signature=`),
+  session cookie names (`PHPSESSID`, `connect.sid`), custom
+  `X-*-Token/Key/Auth` headers, WireGuard `PresharedKey`/`psk=`,
+  token-only URL userinfo (`https://<token>@host/`), the generic `slug_live_...`/`slug_prod_...`
   convention (publishable `pk_`/`sb_publishable_` keys are public
   by design and stay), JWTs and 5-part JWEs, Bearer/Token/Basic/
   Digest auth, OAuth callback `code=`, password hashes
@@ -113,13 +119,17 @@ proofline.py --help | redact --help | verify --help | --version
   XML tags, cookies, URL query/fragment, URL-encoded separators,
   split-line values (next line, YAML block scalar, anchor/tag,
   backslash continuation), `password=Bearer …` as one secret. URL and
-  CLI credentials (`curl -u`, `mysql -p`, `sshpass -p`, `redis-cli -a`).
+  CLI credentials (`curl -u`, `mysql -p`, `sshpass -p`, `redis-cli -a`,
+  `docker login -p`; `docker run -p 8080:80` stays), netrc and
+  `.pgpass` files, short config values (`password=ab1`), unclosed
+  quoted values redacted to end of line (no tail leak).
 - **PII:** emails (incl. `bob [at] example [dot] com`), SSNs,
   Luhn-valid cards, mod-97-valid IBANs, phones (US + international),
   labelled DOB / bank routing / IDs (passport, driver licence, MRN,
   patient/member/policy, national insurance, NHS, SIN, Aadhaar, EIN,
-  bank account, VIN, IMEI), OTP/recovery codes, labelled CVV/PIN, labelled coordinates
-  and home address, IPv4/IPv6.
+  bank account, VIN, IMEI), OTP/recovery codes, labelled CVV/PIN, labelled coordinates,
+  home/mailing/street address, full name, sort code, tax ID,
+  abbreviated-month DOB, dashed IBAN, unicode emails, IPv4/IPv6.
 - **Crypto:** BTC/LTC bech32 + base58check, ETH, XRP, DOGE, labelled
   Solana, xprv/WIF, labelled seed phrases — checksum-validated, so
   random base58/bech32 strings and public tx hashes stay.
@@ -129,7 +139,8 @@ proofline.py --help | redact --help | verify --help | --version
   pairs, triple-quoted values; JSON lines, logfmt, syslog,
   nginx/apache, Java/Go/Node stack traces.
 - **Encoded layers:** a base64/hex blob whose decoded form contains a
-  secret is redacted whole (double-encoding included); benign blobs
+  secret is redacted whole (double-encoding and MIME-wrapped
+  multi-line base64 included); benign blobs
   (images, SHA/checksum hex) are kept.
 - **Smuggling:** zero-width characters, Cyrillic homoglyphs, fullwidth
   forms, bidi/RTL controls, combining accents, control characters,
@@ -176,6 +187,9 @@ proofline.py --help | redact --help | verify --help | --version
 | New provider prefixes / publishable kept | Cloudflare/Supabase-secret/Resend/Square/age/Ansible shapes redacted; `pk_live_`, `sb_publishable_`, age public keys kept; generic `slug_live_` caught, ordinary env IDs kept | test_hostile8 |
 | Labelled short codes | `cvv: 123`, `PIN: 9876`, `OTP is ...`, `seed: ...`, `SSHPASS=`, k8s name/value pair redacted; label prose kept | test_hostile8 |
 | Encoded key names / lowercase IBAN | HTML-entity and unicode/hex escapes normalised; lowercase IBAN mod-97 validated | test_hostile8 |
+| Webhooks / auth schemes / session cookies | Slack+Discord webhook URLs whole, Negotiate/NTLM/AWS4 `Signature=`, `PHPSESSID`/`connect.sid`, `X-*-Auth` headers, WireGuard PSK, docker-login vs docker-run port | test_hostile9 |
+| Prose vs config | `session: authenticated`, `Bearer instruments`, profile URLs kept; `session=authenticated`, real Bearer tokens redacted | test_hostile9 |
+| Receipt order / symlink clobber | Swapped placeholders and unknown entry types fail verify; output symlink to input refused, input untouched | test_hostile9 |
 | Judge CLI | `--help` examples/exit codes, stderr failures naming the file, same-path clobber refused, stdin/stdout piping | test_hostile7 |
 
 ## Known limitations (deliberate tradeoffs)
@@ -189,6 +203,9 @@ proofline.py --help | redact --help | verify --help | --version
 - Encoded blobs are only flagged when the decoded form contains a
   recognisable secret; base64 of a bare unlabelled secret, triple
   encoding, and single blobs over 2 MB are missed.
+- A plain lowercase English word after a generic label or Bearer
+  (`session: authenticated`, `Bearer instruments`) is kept as prose;
+  config syntax (`session=...`, quoted, mixed/digit tokens) redacts.
 - Unlabelled Solana addresses and unlabelled lat/lon pairs are kept
   (indistinguishable from ordinary IDs / map log lines); labelled
   forms are redacted.
@@ -214,7 +231,7 @@ proofline.py --help | redact --help | verify --help | --version
   `tests/test_hostile3.py`, `tests/test_hostile4.py`,
   `tests/test_properties.py`, `tests/test_hostile5.py`,
   `tests/test_hostile6.py`, `tests/test_hostile7.py`,
-  `tests/test_hostile8.py`. All fixture
+  `tests/test_hostile8.py`, `tests/test_hostile9.py`. All fixture
   secrets are dummy values invented for the tests; no real
   credentials are in this repository.
 

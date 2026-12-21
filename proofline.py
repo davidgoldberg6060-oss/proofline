@@ -16,6 +16,8 @@ _STRONG_KEYS = (r"aws[_-]?secret[_-]?access[_-]?key|secret[_-]?access[_-]?key|"
                 r"private[_-]?key(?:[_-]?id)?|account[_-]?key|"
                 r"shared[_-]?access[_-]?signature|encryption[_-]?key|"
                 r"signing[_-]?key|master[_-]?key|consumer[_-]?secret|bindpw|"
+                r"pre[_-]?shared[_-]?key|presharedkey|psk|"
+                r"oauth[_-]?(?:token|signature|consumer[_-]?secret)|"
                 r"password|passwd|passphrase|secret|pwd|sshpass")
 _GENERIC_KEYS = r"token|session(?:[_-]?id)?|cookie|authorization|credentials?"
 # Value: double-quoted (escapes honoured, spaces kept), single-quoted
@@ -43,6 +45,35 @@ PATTERNS = [
     ("kv_secret", re.compile(r"(?im)^[ \t]*-[ \t]*name:\s*[A-Za-z0-9_-]*?(?:" + _STRONG_KEYS + r"|" + _GENERIC_KEYS + r")[A-Za-z0-9_-]*\s*\r?\n[ \t]*value:\s*[\"']?(?P<v>[^\s\"']{4,})"), ("name:",)),
     ("ansible_vault", re.compile(r"\$ANSIBLE_VAULT;[^\n]*\n(?:[0-9a-fA-F]{16,}[ \t]*\r?\n?)+"), ("ansible_vault",)),
     ("digest_response", re.compile(r"(?i)\bresponse\s*=\s*\"(?P<v>[0-9a-f]{16,})\""), ("response",)),
+    # Webhook URLs are bearer secrets whole: anyone holding one can post.
+    ("webhook_url", re.compile(r"https://hooks\.slack\.com/services/T[A-Z0-9]{6,}/B[A-Z0-9]{6,}/[A-Za-z0-9]{16,}"), ("hooks.slack.com",)),
+    ("webhook_url", re.compile(r"https://(?:discord|discordapp)\.com/api/webhooks/\d{10,}/[A-Za-z0-9_-]{20,}"), ("webhooks/",)),
+    # Any Authorization scheme (Negotiate/NTLM/Hawk/AWS4-...): the
+    # credential after the scheme word is the secret. Without this,
+    # generic kv redacted only the scheme name and leaked the token.
+    ("auth_credential", re.compile(r"(?i)\bauthorization\s*[:=]\s*(?:[A-Za-z][A-Za-z0-9_-]*\s+)(?P<v>[A-Za-z0-9._~+/=-]{8,})"), ("authorization",)),
+    # Labelled HMAC/AWS signature (hex or base64, digit+letter checked
+    # in find_redactions so "signature: pending" prose stays).
+    ("signature", re.compile(r"(?i)\bsignature\s*[:=]\s*[\"']?(?P<v>[A-Za-z0-9+/=_-]{24,})"), ("signature",)),
+    # Well-known session cookie names whose label alone is the context.
+    ("kv_secret", re.compile(r"(?i)\b(?:phpsessid|jsessionid|asp\.net_sessionid|laravel_session|connect\.sid)\s*=\s*(?P<v>[^\s;\"']{8,})"),
+     ("phpsessid", "jsessionid", "sessionid", "laravel_session", "connect.sid")),
+    # Custom auth headers: X-Anything-Token/Key/Auth/Secret: <value>.
+    ("kv_secret", re.compile(r"(?im)^[ \t]*x-[a-z0-9-]*?(?:token|key|auth|secret)\s*:\s*(?P<v>\S{8,})"), ("x-",)),
+    ("cli_credential", re.compile(r"(?i)\bdocker\s+login\b[^\n]*?\s(?:-p|--password)(?:=|\s+)(?P<v>[^\s]{4,})"), ("docker",)),
+    ("cli_credential", re.compile(r"(?i)\b(?:wget|curl)\b[^\n]*?\s--(?:password|user)(?:=|\s+)(?P<v>[^\s]{4,})"), ("wget", "curl")),
+    # netrc / .pgpass credential files: context makes the last field a
+    # password even when it is a plain word with no digit or symbol.
+    ("kv_secret", re.compile(r"(?i)\bmachine\s+\S+\s+login\s+\S+\s+password\s+(?P<v>\S{4,})"), ("machine",)),
+    ("kv_secret", re.compile(r"(?m)^[^:\s]+:\d{2,5}:[^:\s]+:[^:\s]+:(?P<v>(?=\S*\d)[^\s:]{4,})\s*$"), (":",)),
+    # Unclosed quoted value (truncated JSON/log): redact to end of line
+    # so the tail of a spaced secret cannot leak past the first word.
+    ("kv_secret", re.compile(r"(?im)\b(?:" + _STRONG_KEYS + r"|" + _GENERIC_KEYS + r")\b[\"']?\s*[:=]\s*[\"'](?P<v>[^\"'\n]{4,})$"),
+     ("password", "secret", "api", "token", "private", "passwd", "pwd", "session", "cookie", "authorization", "credential")),
+    # Short config-syntax values: password=ab1 is a password even at
+    # 1-3 chars; stopword values (true/yes/null) are filtered later.
+    ("kv_secret", re.compile(r"(?i)\b(?:" + _STRONG_KEYS + r")\b[\"']?\s*=\s*[\"']?(?P<v>[^\s\"',;}\]]{1,3})(?=$|[\s\"',;}\]])"),
+     ("password", "passwd", "passphrase", "secret", "api", "token", "private", "pwd", "psk")),
     # password=Bearer <token> is ONE secret, not a kv value "Bearer"
     # plus a separate bearer token.
     ("kv_secret", re.compile(r"(?i)\b(?:" + _STRONG_KEYS + r"|" + _GENERIC_KEYS + r")\b[\"']?\s*[:=]\s*(?P<v>(?:Bearer|Token|Basic)\s+[A-Za-z0-9._~+/=-]{8,})"), ("bearer", "basic")),
@@ -77,18 +108,21 @@ PATTERNS = [
     ("labelled_id", re.compile(r"(?i)\b(?:ein|employer\s+identification(?:\s+number)?)\s*[:=#]?\s*(?P<v>\d{2}-\d{7})"), ("ein", "employer identification")),
     ("labelled_id", re.compile(r"(?i)\b(?:ssn|social\s+security(?:\s+number)?)\s*[:=#]?\s*(?P<v>\d{9})\b"), ("ssn", "social security")),
     ("labelled_id", re.compile(r"(?i)\baccount\s+number\s*[:=#]?\s*(?P<v>\d{8,17})\b"), ("account number",)),
+    ("labelled_id", re.compile(r"(?i)\bsort\s+code\s*[:=#]?\s*(?P<v>\d{2}-\d{2}-\d{2})\b"), ("sort code",)),
+    ("labelled_id", re.compile(r"(?i)\b(?:tax\s+id|tin)\s*[:=#]?\s*(?P<v>\d{2}-\d{7}|\d{3}-\d{2}-\d{4})\b"), ("tax id", "tin")),
+    ("full_name", re.compile(r"(?i)\bfull\s+name\s*[:=]\s*(?P<v>[A-Z][a-z]+(?: [A-Z][a-z]+){1,3})"), ("full name",)),
     ("labelled_id", re.compile(r"(?i)\bvin\s*[:=#]?\s*(?P<v>[A-HJ-NPR-Z0-9]{17})\b"), ("vin",)),
     ("labelled_id", re.compile(r"(?i)\b(?:imei|imsi)\s*[:=#]?\s*(?P<v>\d{15})\b"), ("imei", "imsi")),
     ("labelled_id", re.compile(r"(?i)\biccid\s*[:=#]?\s*(?P<v>\d{19,20})\b"), ("iccid",)),
-    ("otp_code", re.compile(r"(?i)\b(?:otp|verification|one[- ]time|security)\s+code\s*(?:is|:|=)?\s*(?P<v>\d{4,8})\b"), ("otp", "verification code", "one-time", "one time", "security code")),
+    ("otp_code", re.compile(r"(?i)\b(?:otp|verification|one[- ]time|security|auth)\s+code\s*(?:is|:|=)?\s*(?P<v>\d{4,8})\b"), ("otp", "verification code", "one-time", "one time", "security code", "auth code")),
     ("otp_code", re.compile(r"(?i)\botp\s*(?:is|:|=)\s*(?P<v>\d{4,8})\b"), ("otp",)),
-    ("card_code", re.compile(r"(?i)\b(?:cvv|cvc|cid)\s*(?:is|:|=)?\s*(?P<v>\d{3,4})\b"), ("cvv", "cvc", "cid")),
+    ("card_code", re.compile(r"(?i)\b(?:cvv2?|cvc2?|cid)\s*(?:is|:|=)?\s*(?P<v>\d{3,4})\b"), ("cvv", "cvc", "cid")),
     ("card_code", re.compile(r"(?i)\b[a-z0-9_-]*[_-]cvv\s*[:=]\s*(?P<v>\d{3,4})\b"), ("cvv",)),
-    ("pin_code", re.compile(r"\bPIN\s*(?:is|:|=)\s*(?P<v>\d{4,8})\b"), ("pin",)),
+    ("pin_code", re.compile(r"(?i)\bpin(?:\s+code)?\s*(?:is|:|=)\s*(?P<v>\d{4,8})\b"), ("pin",)),
     ("recovery_code", re.compile(r"(?i)\brecovery\s+code\s*[:=#]?\s*(?P<v>[A-Z0-9]{4}(?:-[A-Z0-9]{4}){2,})"), ("recovery code",)),
     ("coordinates", re.compile(r"(?i)\b(?:coordinates|gps|geolocation)\s*[:=]\s*(?P<v>-?\d{1,3}\.\d{3,}\s*,\s*-?\d{1,3}\.\d{3,})"), ("coordinates", "gps", "geolocation")),
-    ("home_address", re.compile(r"(?i)\bhome\s+address\s*[:=]\s*(?P<v>[^\n]{8,})"), ("home address",)),
-    ("dob", re.compile(r"(?i)\b(?:dob|date[_ ]of[_ ]birth)\s*[:=]?\s*(?P<v>(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{4})"), ("dob", "birth")),
+    ("home_address", re.compile(r"(?i)\b(?:home|mailing|street|postal)\s+address\s*[:=]\s*(?P<v>[^\n]{8,})"), ("home address", "mailing address", "street address", "postal address")),
+    ("dob", re.compile(r"(?i)\b(?:dob|date[_ ]of[_ ]birth)\s*[:=]?\s*(?P<v>(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2},?\s+\d{4}|\d{1,2}[- ](?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[- ]\d{4})"), ("dob", "birth")),
     ("email", re.compile(r"\b[A-Za-z0-9._%+-]+\s*(?:\[at\]|\(at\)|\{at\})\s*[A-Za-z0-9.-]+\s*(?:\[dot\]|\(dot\)|\{dot\}|\.)\s*[A-Za-z]{2,}\b", re.I), ("[at]", "(at)", "{at}")),
     ("dob", re.compile(r"(?i)\b(?:dob|date[_ ]of[_ ]birth)\s*[:=]?\s*(?P<v>\d{1,4}[-/]\d{1,2}[-/]\d{1,4})"), ("dob", "birth")),
     ("bank_routing", re.compile(r"(?i)\b(?:routing(?:[_ ]number)?|aba)\s*[:=#]?\s*(?P<v>\d{9})\b"), ("routing", "aba")),
@@ -107,7 +141,7 @@ PATTERNS = [
         r"ya29\.[A-Za-z0-9_-]{20,}|1//0[A-Za-z0-9_-]{20,}|"
         r"cf(?:k|ut|at|ast|oat)_[A-Za-z0-9]{20,}|sb_secret_[A-Za-z0-9_-]{16,}|"
         r"re_(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Z])[A-Za-z0-9]{20,}|"
-        r"sq0atp-[A-Za-z0-9_-]{16,}|FLWSECK_(?:TEST|LIVE)-[A-Za-z0-9-]{16,}|"
+        r"sq0(?:atp|csp|idp)-[A-Za-z0-9_-]{16,}|FLWSECK_(?:TEST|LIVE)-[A-Za-z0-9-]{16,}|"
         r"GOCSPX-[A-Za-z0-9_-]{16,}|pplx-[A-Za-z0-9]{20,}|"
         r"dapi[0-9a-f]{24,}|vc[picrk]_[A-Za-z0-9]{20,}|"
         r"AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{40,})\b"), None),
@@ -124,20 +158,25 @@ PATTERNS = [
     ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{4,}){2,4}={0,2}(?![A-Za-z0-9_-])"), ("eyj",)),
     ("crypto_wallet", re.compile(r"\b(?:bc1|ltc1|tb1|addr1|cosmos1)[ac-hj-np-z02-9]{11,90}\b"), ("bc1", "ltc1", "tb1", "addr1", "cosmos1")),
     ("crypto_wallet", re.compile(r"\b0x[0-9a-fA-F]{40}\b"), ("0x",)),
+    ("crypto_wallet", re.compile(r"\bbitcoincash:[qp][a-z0-9]{41}\b"), ("bitcoincash:",)),
     ("crypto_wallet", re.compile(r"\b(?:xprv[1-9A-HJ-NP-Za-km-z]{100,}|[13][1-9A-HJ-NP-Za-km-z]{25,34}|[LM][1-9A-HJ-NP-Za-km-z]{26,33}|D[1-9A-HJ-NP-Za-km-z]{25,34}|r[1-9A-HJ-NP-Za-km-z]{24,34}|T[1-9A-HJ-NP-Za-km-z]{33}|[5KL][1-9A-HJ-NP-Za-km-z]{50,51})\b"), None),
     ("crypto_wallet", re.compile(r"(?i)\b(?:solana|sol)(?:\s+wallet|\s+address)?\s*[:=]?\s*(?P<v>[1-9A-HJ-NP-Za-km-z]{32,45})\b"), ("solana", "sol ")),
     ("query_secret", re.compile(r"(?i)[?&](?:[a-z0-9_-]*?(?:signature)|sig|code|auth)=(?P<v>[A-Za-z0-9._~%+/=-]{8,})"), ("?",)),
     ("bearer_token", re.compile(r"(?i)\b(?:Bearer|Token|ApiKey)\s*:?\s+(?P<v>[A-Za-z0-9._~+/=-]{8,})"), ("bearer", "token", "apikey")),
     ("cli_credential", re.compile(r"(?i)(?:\bcurl\b[^\n]*?\s-u\s+[^\s:]+:|\b(?:mysql|mariadb)\b[^\n]*?\s-p)(?P<v>[^\s]{4,})"), ("curl", "mysql", "mariadb")),
     ("basic_auth", re.compile(r"(?i)\bBasic\s+(?P<v>[A-Za-z0-9+/]{8,}={0,2})"), ("basic",)),
-    ("kv_secret", re.compile(r"(?i)[\"']?(?:" + _STRONG_KEYS + r")\b[\"']?\s*(?:[:=]|%3[da])\s*" + _VALUE), ("password", "passwd", "passphrase", "secret", "api", "token", "private", "pwd", "sshpass", "accountkey", "account_key", "bindpw", "sharedaccess", "shared_access")),
+    ("kv_secret", re.compile(r"(?i)[\"']?(?:" + _STRONG_KEYS + r")\b[\"']?\s*(?:[:=]|%3[da])\s*" + _VALUE), ("password", "passwd", "passphrase", "secret", "api", "token", "private", "pwd", "sshpass", "accountkey", "account_key", "bindpw", "sharedaccess", "shared_access", "psk", "preshared", "pre-shared", "pre_shared", "oauth")),
     ("kv_secret", re.compile(r"(?i)[\"']?(?:" + _GENERIC_KEYS + r")\b[\"']?\s*(?:[:=]|%3[da])\s*"
                              r"""(?:"(?P<v1>(?:\\.|[^"\\]){8,})"|'(?P<v2>[^']{8,})'|["']?(?P<v3>[^\s"',;}\]]{8,}))"""), ("token", "session", "cookie", "authorization", "credential")),
     ("xml_secret", re.compile(r"(?i)<(?:" + _STRONG_KEYS + r")\s*>(?P<v>[^<]{4,})</"), ("<",)),
     ("url_credential", re.compile(r"://[^/\s:@]*:(?P<v>[^/\s@]{3,})@"), ("://",)),
-    ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), ("@",)),
+    # Token-only userinfo (git clone https://<token>@host/...): long
+    # and digit/symbol-bearing, so https://bob@example.com/ profiles stay.
+    ("url_credential", re.compile(r"://(?P<v>(?=[^/\s:@]*[\d._~-])[^/\s:@]{12,})@(?=[^/\s]+/)"), ("://",)),
+    ("email", re.compile(r"(?i)\bmailto:(?P<v>[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[^\W\d_]{2,})"), ("mailto:",)),
+    ("email", re.compile(r"(?<!:)(?<!://)\b[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[^\W\d_]{2,}\b"), ("@",)),
     ("ssn", re.compile(r"\b\d{3}[- .]\d{2}[- .]\d{4}\b"), "digit"),
-    ("iban", re.compile(r"\b[A-Za-z]{2}\d{2}(?:[ ]?[A-Za-z0-9]{4}){2,7}(?:[ ]?[A-Za-z0-9]{1,3})?\b"), "digit"),
+    ("iban", re.compile(r"\b[A-Za-z]{2}\d{2}(?:[ -]?[A-Za-z0-9]{4}){2,7}(?:[ -]?[A-Za-z0-9]{1,3})?\b"), "digit"),
     ("card", re.compile(r"\b(?:\d[ .-]?){12,18}\d\b"), "digit"),
     ("phone", re.compile(r"(?i)\b(?:phone|tel|mobile|cell)(?:\s+number)?\s*(?:[:=]|is)\s*(?P<v>\+?1?\d{10})\b"), ("phone", "tel", "mobile", "cell")),
     ("phone", re.compile(r"(?<!\d)(?:\+?1[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}(?!\d)"), "digit"),
@@ -234,6 +273,8 @@ def _base58check_ok(value, alphabet=_B58):
     checksum). Random base58-looking strings fail with prob. ~1-2^-32,
     so wallet patterns do not eat ordinary IDs. XRP uses its own
     alphabet ordering."""
+    if any(ch not in alphabet for ch in value):
+        return False
     n = 0
     for ch in value:
         n = n * 58 + alphabet.index(ch)
@@ -313,6 +354,29 @@ def _decoded_is_secret(data, depth):
 def _encoded_candidates(norm, index, ends, depth):
     """(start, prio, neglen, end, type) in ORIGINAL coordinates."""
     out, budget, cache = [], 32 * 1024 * 1024, {}
+    # MIME-wrapped base64 (76-col lines): decode the joined block; a
+    # secret inside redacts the whole block, benign wrapped images
+    # decode to binary and stay.
+    # Line-anchored and length-bounded: an unbounded {40,} here is
+    # quadratic on a multi-MB single-line blob with no newline.
+    for m in re.finditer(r"(?m)^[ \t]*(?:[A-Za-z0-9+/]{40,120}={0,2}\r?\n){1,}"
+                         r"[ \t]*[A-Za-z0-9+/]{8,120}={0,2}", norm):
+        blob = re.sub(r"\s", "", m.group())
+        if len(blob) > 2 * 1024 * 1024:
+            continue
+        try:
+            data = base64.b64decode(blob + "=" * (-len(blob) % 4),
+                                    validate=False)
+        except (binascii.Error, ValueError):
+            continue
+        if not _decoded_is_secret(data, depth):
+            continue
+        if index is None:
+            o_start, o_end = m.start(), m.end()
+        else:
+            o_start, o_end = index[m.start()], ends[m.end() - 1]
+        out.append((o_start, 2, -(o_end - o_start), o_end,
+                    "encoded_secret"))
     for rx, is_hex in ((_B64_RE, False), (_HEX_RE, True)):
         for m in rx.finditer(norm):
             blob = m.group()
@@ -395,6 +459,8 @@ def find_redactions(text, _depth=0):
                         "accepted", "rejected", "denied", "granted", "locked",
                         "forgot", "confirmation", "current", "new", "old",
                         "temporary", "visible", "hidden", "entered", "stored",
+                        "negotiate", "ntlm", "bearer", "basic", "digest",
+                        "hawk", "oauth", "kerberos",
                         "hashed", "encrypted", "plaintext", "visible"):
                     continue
                 if typ == "labelled_id" and not any(c.isdigit() for c in value):
@@ -405,17 +471,45 @@ def find_redactions(text, _depth=0):
                          any(c.islower() for c in value)) or
                         "+" in value or "/" in value or "=" in value):
                     continue  # "Basic authentication is enabled" is prose
+                if typ == "signature" and not (
+                        any(c.isdigit() for c in value) and
+                        any(c.isalpha() for c in value)):
+                    continue  # "signature: pendingverification" is prose
+                if typ == "home_address" and not any(
+                        c.isdigit() for c in value):
+                    continue  # "street address: unknown" is prose
+                if typ == "kv_secret" and re.fullmatch(
+                        r"(?i)(?:bearer|token|basic) [a-z]+", value):
+                    continue  # "Authorization: Bearer instruments"
+                if typ in ("bearer_token", "auth_credential") and \
+                        value.isalpha() and value.islower():
+                    continue  # "Bearer instruments" / "token: development"
+                if typ == "kv_secret" and value.isalpha() and \
+                        value.islower():
+                    # Generic label + colon + plain English word is
+                    # prose ("session: authenticated", "cookie:
+                    # chocolate"); config syntax (session=..., quoted
+                    # values, strong keys) still redacts.
+                    keypart = norm[m.start():start].lower()
+                    if ":" in keypart and "=" not in keypart and \
+                            not keypart.rstrip().endswith(('"', "'")) and \
+                            re.search(r"(?:token|session|cookie|"
+                                      r"authorization|credentials?)\b",
+                                      keypart) and not re.search(
+                                      r"(?:password|passwd|secret|api|"
+                                      r"private|pwd|psk)", keypart):
+                        continue
                 if typ == "crypto_wallet":
                     if value.startswith(("bc1", "ltc1", "tb1", "addr1", "cosmos1")):
                         if not _bech32_ok(value):
                             continue
-                    elif value.startswith(("0x", "xprv")) or "sol" in low[max(0, start - 20):start]:
+                    elif value.startswith(("0x", "xprv", "bitcoincash:")) or "sol" in low[max(0, start - 20):start]:
                         pass  # exact-length hex / extended key / labelled solana
                     elif not _base58check_ok(
                             value, _B58_XRP if value.startswith("r") else _B58):
                         continue
                 if typ == "iban":
-                    compact = value.replace(" ", "").upper()
+                    compact = value.replace(" ", "").replace("-", "").upper()
                     rearranged = compact[4:] + compact[:4]
                     numeric = "".join(str(int(c, 36)) for c in rearranged)
                     if not (15 <= len(compact) <= 34 and int(numeric) % 97 == 1):
@@ -434,7 +528,10 @@ def find_redactions(text, _depth=0):
                 cands.append((o_start, prio, -(o_end - o_start), o_end, typ))
         if _depth < 2:
             cands.extend(_encoded_candidates(norm, index, ends, _depth))
-    cands.sort()
+    # Same start: longest span wins (a multiline quoted value must
+    # beat its own first line; an unclosed-quote tail must beat the
+    # first word). Earlier pattern priority breaks remaining ties.
+    cands.sort(key=lambda c: (c[0], c[2], c[1]))
     chosen, occupied_until = [], -1
     for start, prio, neglen, end, typ in cands:
         if start >= occupied_until:
@@ -507,6 +604,7 @@ _RECEIPT_KEYS = {
         "output_sha256", "entries", "head"},
 }
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
+_KNOWN_TYPES = {typ for typ, _rx, _tr in PATTERNS} | {"encoded_secret"}
 
 def _is_int(x):
     return isinstance(x, int) and not isinstance(x, bool)
@@ -521,6 +619,7 @@ def verify(redacted, receipt):
     altered after redaction, not who produced it."""
     if not isinstance(redacted, str) or not isinstance(receipt, dict) \
             or receipt.get("tool") != "proofline" \
+            or not _is_int(receipt.get("version")) \
             or receipt.get("version") not in _RECEIPT_KEYS \
             or set(receipt) != _RECEIPT_KEYS[receipt["version"]] \
             or not _is_int(receipt.get("count")) \
@@ -534,17 +633,22 @@ def verify(redacted, receipt):
         return False, "malformed receipt: bad placeholder_tag"
     if receipt["output_sha256"] != sha(redacted):
         return False, "output hash mismatch: redacted text was altered"
-    placeholders = collections.Counter(re.findall(
-        r"\[" + tag + r":[a-z0-9_]+#\d+\]", redacted))
+    found = re.findall(r"\[" + tag + r":([a-z0-9_]+)#(\d+)\]", redacted)
+    placeholders = collections.Counter(
+        f"[{tag}:{t}#{i}]" for t, i in found)
     if sum(placeholders.values()) != len(receipt["entries"]):
         return False, "placeholder count does not match receipt entries"
+    if [(t, int(i)) for t, i in found] != [
+            (e.get("type"), e.get("i")) if isinstance(e, dict)
+            else (None, None) for e in receipt["entries"]]:
+        return False, "placeholder order does not match receipt entries"
     prev = "0" * 64
     for i, e in enumerate(receipt["entries"]):
         if not isinstance(e, dict) or set(e) != _ENTRY_KEYS \
                 or not all(_is_int(e[k]) for k in ("i", "line", "col", "len")) \
                 or e["line"] < 1 or e["col"] < 1 or e["len"] < 1 \
                 or not isinstance(e["type"], str) \
-                or not re.fullmatch(r"[a-z0-9_]+", e["type"]) \
+                or e["type"] not in _KNOWN_TYPES \
                 or not all(isinstance(e[k], str) and _HEX64.match(e[k])
                            for k in ("value_sha256", "prev", "chain")):
             return False, f"entry {i} malformed"
@@ -594,8 +698,14 @@ def _load_receipt(path):
         raise _CliError(f"receipt {where} is not valid JSON: {exc}")
 
 def _same_path(a, b):
-    return a != "-" and b != "-" and \
-        os.path.abspath(a) == os.path.abspath(b)
+    if a == "-" or b == "-":
+        return False
+    if os.path.realpath(a) == os.path.realpath(b):
+        return True
+    try:  # hardlink: different names, same inode, still a clobber
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
 
 def main(argv=None):
     p = argparse.ArgumentParser(
@@ -608,7 +718,7 @@ def main(argv=None):
   proofline.py verify - r.json < safe.log
 
 Exit codes: 0 ok, 1 verification/input failure, 2 usage error.""")
-    p.add_argument("--version", action="version", version="proofline 1.1")
+    p.add_argument("--version", action="version", version="proofline 1.2")
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser(
         "redact", help="redact a log file (or stdin with -)",
@@ -678,7 +788,10 @@ Exit codes: 0 ok, 1 verification/input failure, 2 usage error.""")
     except BrokenPipeError:
         return 1
     ok, reason = verify(redacted, receipt)
-    print(reason, file=sys.stdout if ok else sys.stderr)
+    try:
+        print(reason, file=sys.stdout if ok else sys.stderr)
+    except BrokenPipeError:
+        return 1
     return 0 if ok else 1
 
 if __name__ == "__main__":
