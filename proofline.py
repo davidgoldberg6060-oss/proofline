@@ -24,6 +24,37 @@ _GENERIC_KEYS = r"token|session(?:[_-]?id)?|cookie|authorization|credentials?"
 # (may span lines), or bare token. Groups v1/v2/v3; first hit wins.
 _VALUE = r"""(?:"(?P<v1>(?:\\.|[^"\\]){4,})"|'(?P<v2>[^']{4,})'|["']?(?P<v3>[^\s"',;}\]]{4,}))"""
 
+# Generic secret label (battery v10): any label whose segments name a
+# secret -- db_password, session_secret, auth_code, masterKey,
+# "api key", clientsecret -- not just the exact keys above. The regex
+# only requires a keyword substring; _secret_label() then validates
+# segment boundaries, so monkey/keyboard/author/secretary/compass and
+# metadata labels (token_count, auth_method, password_policy,
+# public_key) stay untouched.
+_LABEL_KW = (r"password|passwd|passphrase|passcode|secret|token|"
+             r"credential|api[_-]?key|private[_-]?key|master[_-]?key|"
+             r"signing[_-]?key|encryption[_-]?key|access[_-]?key|"
+             r"session[_-]?key|ssh[_-]?key|auth|otp|pin|cvv|cvc|salt|"
+             r"seed|mnemonic|cookie|session|bearer|pwd|psk|pass|key|code|phrase|totp|jwt|mfa")
+_LABEL = (r"(?P<label>(?:[A-Za-z0-9][A-Za-z0-9_.\-]{0,40}?)?(?i:" +
+          _LABEL_KW + r")[A-Za-z0-9_.\-]{0,24}"
+          r"|(?:api|secret|private|master|signing|encryption|access|"
+          r"session|ssh|shared|consumer|client|db|database|user|admin|"
+          r"service|webhook|cookie|jwt|auth|bearer|refresh|csrf|xsrf|"
+          r"public)[ ](?:key|token|secret|password|code|credential)"
+          r"|(?:auth|security|verification|recovery|backup|access|"
+          r"otp|login|confirmation|reset|invite)[ ]code"
+          r"|(?:seed|recovery|secret)[ ]phrase)")
+_LABEL_TRIGGERS = ("password", "secret", "token", "key", "pass", "cred",
+                   "auth", "otp", "pin", "cvv", "cvc", "salt", "seed",
+                   "cookie", "session", "pwd", "psk", "mnemonic", "bearer",
+                   "code", "phrase", "totp", "jwt", "mfa")
+# Value incl. short config values; find_redactions restricts <4 chars
+# to '=' syntax (password=ab1) or digit codes (cvv: 123), so prose
+# like "Secret: the meeting..." keeps its short first word.
+_VALUE_ANY = (r"""(?:"(?P<v1>(?:\\.|[^"\\]){1,})"|'(?P<v2>[^']{1,})'"""
+              r"""|["']?(?P<v3>[^\s"',;}\]]{1,}))""")
+
 # (type, regex, triggers) — triggers are lowercase substrings, any of
 # which must appear before the pattern runs (huge-input fast path);
 # None = always run, "digit" = any digit must be present. The secret is
@@ -100,6 +131,30 @@ PATTERNS = [
     # value must look like a secret (digit/symbol), prose words are kept.
     ("kv_secret", re.compile(r"(?i)\b(?:" + _STRONG_KEYS + r")\b[ \t]+(?P<v>(?=\S*[0-9/_+=.\-])\S{4,})"),
      ("password", "secret", "api", "token", "private", "passwd", "pwd")),
+    # --- generic secret labels (battery v10) ---
+    # Unclosed quoted value under a generic label: tail to end of line.
+    ("kv_secret", re.compile(r"(?im)(?<![A-Za-z0-9_.])[\"']?" + _LABEL + r"[\"']?\s*[:=]\s*[\"'](?P<v>[^\"'\n]{4,})$"), _LABEL_TRIGGERS),
+    # YAML block scalar under a generic label.
+    ("kv_secret", re.compile(r"(?im)^[ \t]*[\"']?" + _LABEL + r"[\"']?\s*:\s*[>|][+-]?\d*\s*(?:#.*)?\r?\n(?P<v>(?:[ \t]+[^\n]*(?:\r?\n|$)|[ \t]*\r?\n)+)"), ("|", ">")),
+    # Triple-quoted value under a generic label.
+    ("kv_secret", re.compile(r"(?is)(?<![A-Za-z0-9_.])[\"']?" + _LABEL + r"[\"']?\s*[:=]\s*(?:\"\"\"|''')(?P<v>.{4,}?)(?:\"\"\"|''')"), ('"""', "'''")),
+    # YAML anchor/tag before a generic label's value.
+    ("kv_secret", re.compile(r"(?i)(?<![A-Za-z0-9_.])[\"']?" + _LABEL + r"[\"']?\s*[:=]\s*(?:&\S+\s+|!!?\w+\s+)" + _VALUE), ("&", "!")),
+    # XML element named for a secret: <db_password>value</db_password>.
+    ("kv_secret", re.compile(r"(?i)<" + _LABEL + r"\s*>(?P<v>[^<]{4,})</"), ("<",)),
+    # Array of secrets under a generic label: passwords=["...", "..."]
+    # redacts the whole bracket body, not just the first element.
+    ("kv_secret", re.compile(r"(?i)(?<![A-Za-z0-9_.])[\"']?" + _LABEL + r"[\"']?\s*[:=]\s*\[(?P<v>[^\]]{4,})\]"), _LABEL_TRIGGERS),
+    # Main generic form: label (=|:|is) value, quoted or bare.
+    ("kv_secret", re.compile(r"(?i)(?<![A-Za-z0-9_.])[\"']?" + _LABEL + r"[\"']?\s*(?:[:=]|%3[da]|\bis\b)\s*" + _VALUE_ANY), _LABEL_TRIGGERS),
+    # Space/newline-separated generic label (ENV/netrc/properties):
+    # value must look secret (digit/symbol), or be a long plain word
+    # under a compound label (db_password correcthorsebattery);
+    # prose words after a bare label stay (secret ingredient...).
+    ("kv_secret", re.compile(r"(?i)(?<![A-Za-z0-9_.])" + _LABEL + r"(?:[ \t]+|\r?\n[ \t]*)(?P<v>(?=\S*[0-9/_+=.\-])\S{4,}|[a-z]{10,})"), _LABEL_TRIGGERS),
+    # Kubernetes env pair / Terraform default under a generic label.
+    ("kv_secret", re.compile(r"(?im)^[ \t]*-[ \t]*name:\s*[\"']?" + _LABEL + r"[\"']?\s*\r?\n[ \t]*value:\s*[\"']?(?P<v>[^\s\"']{4,})"), ("name:",)),
+    ("kv_secret", re.compile(r"(?is)\bvariable\s+\"" + _LABEL + r"\"\s*\{.{0,600}?\bdefault\s*=\s*[\"'](?P<v>[^\"']{4,})[\"']"), ("variable",)),
     ("labelled_id", re.compile(r"(?i)\b(?:passport(?:\s*(?:number|no\.?))?|driver'?s?\s+licen[cs]e(?:\s*(?:number|no\.?))?|medical\s+record(?:\s*(?:number|no\.?))?|mrn|patient\s+id|member\s+id|policy\s+number)\s*[:=#]?\s*(?P<v>[A-Z0-9][A-Z0-9-]{3,})"), ("passport", "licen", "medical", "mrn", "patient", "member", "policy")),
     ("labelled_id", re.compile(r"(?i)\bnational\s+insurance(?:\s+number)?\s*[:=#]?\s*(?P<v>[A-Z]{2} ?\d{2} ?\d{2} ?\d{2} ?[A-D])"), ("national insurance",)),
     ("labelled_id", re.compile(r"(?i)\bnhs(?:\s+number)?\s*[:=#]?\s*(?P<v>\d{3}[ -]\d{3}[ -]\d{4})"), ("nhs",)),
@@ -415,6 +470,80 @@ def _encoded_candidates(norm, index, ends, depth):
                         "encoded_secret"))
     return out
 
+_LABEL_KEYWORDS = {
+    "password", "passwd", "passphrase", "passcode", "pass", "pwd",
+    "passwords", "passphrases", "passcodes",
+    "secret", "secrets", "token", "tokens", "credential", "credentials",
+    "auth", "otp", "pin", "cvv", "cvc", "cid", "salt", "seed",
+    "mnemonic", "cookie", "session", "bearer", "psk", "key", "keys",
+    "totp", "jwt", "mfa",
+    "apikey", "presharedkey", "bindpw", "sshpass",
+}
+# Metadata suffixes: the value describes the secret, it is not one
+# (token_count=42, auth_method=oauth, password_policy=...).
+_LABEL_META_SUFFIX = {
+    "count", "length", "type", "method", "policy", "timeout", "expiry",
+    "expires", "expiration", "status", "required", "field", "manager",
+    "input", "attempt", "attempts", "reset", "login", "authentication",
+    "hint", "question", "visibility", "visible", "format", "algorithm",
+    "algo", "version", "rotation", "age", "ttl", "limit", "rate",
+    "bucket", "usage", "quota", "header", "name", "url", "endpoint",
+    "path", "file", "dir", "provider", "issuer", "ingredient",
+    "rejected", "expired", "revoked", "changed", "minimum", "strength",
+    "complexity", "history", "recovery", "questionnaire", "label",
+    "description", "enabled", "disabled", "mode", "scheme", "protocol",
+    "flow", "grant", "scope", "audience", "lifetime", "duration",
+}
+# Concatenated forms with no separator/camel boundary to split on.
+_LABEL_CONCAT_SUFFIX = (
+    "apikey", "masterkey", "secretkey", "privatekey", "signingkey",
+    "encryptionkey", "accesskey", "sessionkey", "sshkey", "accesstoken",
+    "authtoken", "refreshtoken", "idtoken", "sessiontoken",
+    "clientsecret", "appsecret", "sharedsecret", "webhooksecret",
+    "cookiesecret", "jwtsecret", "dbpassword", "userpassword",
+    "adminpassword", "authcode", "otpcode", "pincode", "seedphrase",
+    "presharedkey",
+)
+_CODE_PREFIX = {"auth", "otp", "security", "verification", "recovery",
+                "backup", "access", "login", "confirmation", "reset",
+                "invite", "one", "two", "factor", "mfa", "2fa", "totp"}
+
+def _label_segments(label):
+    parts = []
+    for chunk in re.split(r"[_\-.\s]+", label):
+        # camelCase / PascalCase split: masterKey -> master, Key
+        parts.extend(p.lower() for p in re.findall(
+            r"[A-Z]+(?![a-z])|[A-Z][a-z0-9]*|[a-z0-9]+", chunk) if p)
+    return parts
+
+def _secret_label(label):
+    """True if a label names a secret value (battery v10).
+
+    Segment-aware: db_password / sessionSecret / "api key" yes;
+    monkey / keyboard / author / secretary / compass no. Public and
+    publishable keys and metadata labels (token_count, auth_method,
+    password_policy, secret_name) are not secrets.
+    """
+    low = label.lower()
+    segments = _label_segments(label)
+    if not segments:
+        return False
+    if segments[0] in ("public", "publishable") or \
+            "publishable" in segments:
+        return False
+    if segments[-1] in _LABEL_META_SUFFIX and len(segments) > 1:
+        return False
+    if any(s in _LABEL_KEYWORDS for s in segments):
+        return True
+    if "code" in segments and any(s in _CODE_PREFIX for s in segments):
+        return True
+    if "phrase" in segments and any(
+            s in ("seed", "recovery", "secret") for s in segments):
+        return True
+    compact = re.sub(r"[_\-.\s]", "", low)
+    return any(compact == c or compact.endswith(c)
+               for c in _LABEL_CONCAT_SUFFIX)
+
 def find_redactions(text, _depth=0):
     """Return sorted, non-overlapping (start, end, type) spans in the
     ORIGINAL text. Earlier patterns win overlaps; longer span wins ties."""
@@ -447,8 +576,36 @@ def find_redactions(text, _depth=0):
                     digits = re.sub(r"\D", "", value)
                     if not (13 <= len(digits) <= 19 and luhn_ok(digits)):
                         continue
-                if re.match(r"\[REDACTED\d*:", value):
+                if re.match(r"\[?REDACTED\d*:", value):
                     continue  # idempotent: never re-redact our own placeholders
+                label = m.group("label") if "label" in rx.groupindex \
+                    else None
+                if label is not None and not _secret_label(label):
+                    continue  # monkey=, author=, token_count=, public_key=
+                if typ == "kv_secret" and re.search(
+                        r"(?i)(?:public|publishable)[_\- ]$",
+                        norm[max(0, m.start() - 14):m.start()]):
+                    continue  # public_token:/publishable key: is public
+                if label is not None and value.isalpha() and \
+                        value.islower() and len(value) >= 10:
+                    # Plain-word space-separated value: only compound
+                    # labels are config here; "secret ingredient" and
+                    # "password reset..." prose stays.
+                    keypart = norm[m.start():start].lower()
+                    if not re.search(r"[:=]|\bis\b", keypart) and \
+                            len(_label_segments(label)) < 2:
+                        continue
+                if label is not None and len(value) < 4:
+                    # Short values only in config syntax (password=ab1)
+                    # or as digit codes (cvv: 123); prose first words
+                    # after ':'/'is' ("Secret: the meeting") stay.
+                    keypart = norm[m.start():start].lower()
+                    if "=" not in keypart and "%3d" not in keypart and \
+                            not (value.isdigit() and any(
+                                s in ("pin", "cvv", "cvc", "cid", "otp",
+                                      "code")
+                                for s in _label_segments(label))):
+                        continue
                 if typ == "kv_secret" and value.lower().strip(").,;]}\"'") in (
                         "null", "true", "false", "none", "yes", "no", "enabled",
                         "disabled", "present", "missing", "provided", "empty",
@@ -460,7 +617,10 @@ def find_redactions(text, _depth=0):
                         "forgot", "confirmation", "current", "new", "old",
                         "temporary", "visible", "hidden", "entered", "stored",
                         "negotiate", "ntlm", "bearer", "basic", "digest",
-                        "hawk", "oauth", "kerberos",
+                        "hawk", "oauth", "kerberos", "unavailable",
+                        "available", "revoked", "rotated", "unchanged",
+                        "configured", "unset", "the", "and", "for",
+                        "with", "this", "that", "your", "please",
                         "hashed", "encrypted", "plaintext", "visible"):
                     continue
                 if typ == "labelled_id" and not any(c.isdigit() for c in value):
@@ -491,7 +651,16 @@ def find_redactions(text, _depth=0):
                     # chocolate"); config syntax (session=..., quoted
                     # values, strong keys) still redacts.
                     keypart = norm[m.start():start].lower()
-                    if ":" in keypart and "=" not in keypart and \
+                    # Generic-label pattern: prose only when the label
+                    # is exactly one generic word (session_id: abc and
+                    # token_value: abc are config, not prose).
+                    exact_generic = label is None or \
+                        _label_segments(label) in (
+                            ["token"], ["session"], ["cookie"],
+                            ["authorization"], ["credential"],
+                            ["credentials"])
+                    if exact_generic and ":" in keypart and \
+                            "=" not in keypart and \
                             not keypart.rstrip().endswith(('"', "'")) and \
                             re.search(r"(?:token|session|cookie|"
                                       r"authorization|credentials?)\b",
@@ -509,10 +678,27 @@ def find_redactions(text, _depth=0):
                             value, _B58_XRP if value.startswith("r") else _B58):
                         continue
                 if typ == "iban":
-                    compact = value.replace(" ", "").replace("-", "").upper()
-                    rearranged = compact[4:] + compact[:4]
-                    numeric = "".join(str(int(c, 36)) for c in rearranged)
-                    if not (15 <= len(compact) <= 34 and int(numeric) % 97 == 1):
+                    # The pattern can swallow a trailing word as its
+                    # final group ("...1332 end"); trim separator
+                    # segments until the mod-97 checksum validates.
+                    while True:
+                        compact = value.replace(" ", "").replace(
+                            "-", "").upper()
+                        rearranged = compact[4:] + compact[:4]
+                        numeric = "".join(
+                            str(int(c, 36)) for c in rearranged)
+                        if 15 <= len(compact) <= 34 and \
+                                int(numeric) % 97 == 1:
+                            break
+                        cut = max(value.rfind(" "), value.rfind("-"))
+                        if cut <= 0:
+                            break
+                        value = value[:cut]
+                        end = start + len(value)
+                    else:
+                        continue
+                    if not (15 <= len(compact) <= 34 and
+                            int(numeric) % 97 == 1):
                         continue
                 if typ == "ipv6":
                     try:
@@ -718,7 +904,7 @@ def main(argv=None):
   proofline.py verify - r.json < safe.log
 
 Exit codes: 0 ok, 1 verification/input failure, 2 usage error.""")
-    p.add_argument("--version", action="version", version="proofline 1.2")
+    p.add_argument("--version", action="version", version="proofline 1.3")
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser(
         "redact", help="redact a log file (or stdin with -)",

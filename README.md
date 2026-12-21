@@ -8,7 +8,7 @@ and a SHA-256 of the removed value — never the value itself. Anyone
 can verify the receipt against the redacted log and confirm neither
 was altered after the fact. Redaction you can audit.
 
-**[Live demo](demo.html)** · **177 tests** · Test: `python3 -m unittest discover -s tests -v`
+**[Live demo](demo.html)** · **3,797 tests** · Test: `python3 -m unittest discover -s tests -v`
 
 **Discipline:** Precision (Code Olympics Winter Championship, Dec 18–21, 2026)
 **Team:** bored penguien — Treyvon Pattillo (solo)
@@ -38,8 +38,10 @@ tracebacks, ever.
 python3 -m unittest discover -s tests -v
 ```
 
-177 tests: unit, nine hostile-input batteries, and seeded property /
-mutation fuzzing. Every claim in this README is backed by a test named
+3,797 tests: unit, ten hostile-input batteries (battery 10 alone is
+3,620 generated matrix cases: secret label x separator x value shape,
+config format x label, PII variants, false-positive corpus, receipt
+tamper variants), and seeded property / mutation fuzzing. Every claim in this README is backed by a test named
 in the edge-case table below.
 
 ## CLI reference
@@ -114,6 +116,12 @@ proofline.py --help | redact --help | verify --help | --version
   by design and stay), JWTs and 5-part JWEs, Bearer/Token/Basic/
   Digest auth, OAuth callback `code=`, password hashes
   (bcrypt/argon2/crypt/htpasswd), Cloudflare/Heroku labelled values.
+- **Generic secret labels:** any label whose segments name a secret
+  (`db_password`, `session_secret`, `auth_code`, `masterKey`,
+  `api key`, `clientsecret`, plurals, `salt`, `totp`, `jwt`) with
+  `=`, `:`, or `is` — segment-aware, so `monkey=`, `keyboard=`,
+  `author=`, `token_count=`, `auth_method=`, `password_policy=` and
+  `public_key=` stay byte-identical.
 - **Labelled secrets:** `api_key=` / `password=` / `secret=` pairs —
   quoted values with spaces, multi-word passphrases, `secret is …`,
   XML tags, cookies, URL query/fragment, URL-encoded separators,
@@ -190,6 +198,7 @@ proofline.py --help | redact --help | verify --help | --version
 | Webhooks / auth schemes / session cookies | Slack+Discord webhook URLs whole, Negotiate/NTLM/AWS4 `Signature=`, `PHPSESSID`/`connect.sid`, `X-*-Auth` headers, WireGuard PSK, docker-login vs docker-run port | test_hostile9 |
 | Prose vs config | `session: authenticated`, `Bearer instruments`, profile URLs kept; `session=authenticated`, real Bearer tokens redacted | test_hostile9 |
 | Receipt order / symlink clobber | Swapped placeholders and unknown entry types fail verify; output symlink to input refused, input untouched | test_hostile9 |
+| Generic labels / matrix | 75 secret labels x 5 separators x 6 value shapes, 33 config formats x 12 labels, PII + false-positive + tamper matrices; lookalikes (`monkey=`, `author=`) and metadata (`token_count=`) kept, IBAN trailing-word swallow fixed | test_hostile10 |
 | Judge CLI | `--help` examples/exit codes, stderr failures naming the file, same-path clobber refused, stdin/stdout piping | test_hostile7 |
 
 ## Known limitations (deliberate tradeoffs)
@@ -231,7 +240,8 @@ proofline.py --help | redact --help | verify --help | --version
   `tests/test_hostile3.py`, `tests/test_hostile4.py`,
   `tests/test_properties.py`, `tests/test_hostile5.py`,
   `tests/test_hostile6.py`, `tests/test_hostile7.py`,
-  `tests/test_hostile8.py`, `tests/test_hostile9.py`. All fixture
+  `tests/test_hostile8.py`, `tests/test_hostile9.py`,
+  `tests/test_hostile10.py`. All fixture
   secrets are dummy values invented for the tests; no real
   credentials are in this repository.
 
