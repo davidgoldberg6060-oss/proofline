@@ -36,7 +36,7 @@ _LABEL_KW = (r"password|passwd|passphrase|passcode|secret|token|"
              r"signing[_-]?key|encryption[_-]?key|access[_-]?key|"
              r"session[_-]?key|ssh[_-]?key|auth|otp|pin|cvv|cvc|salt|"
              r"seed|mnemonic|cookie|session|bearer|pwd|psk|pass|key|code|phrase|totp|jwt|mfa")
-_LABEL = (r"(?P<label>(?:[A-Za-z0-9][A-Za-z0-9_.\-]{0,40}?)?(?i:" +
+_LABEL = (r"(?P<label>_?(?:[A-Za-z0-9][A-Za-z0-9_.\-]{0,40}?)?(?i:" +
           _LABEL_KW + r")[A-Za-z0-9_.\-]{0,24}"
           r"|(?:api|secret|private|master|signing|encryption|access|"
           r"session|ssh|shared|consumer|client|db|database|user|admin|"
@@ -132,6 +132,24 @@ PATTERNS = [
     ("kv_secret", re.compile(r"(?i)\b(?:" + _STRONG_KEYS + r")\b[ \t]+(?P<v>(?=\S*[0-9/_+=.\-])\S{4,})"),
      ("password", "secret", "api", "token", "private", "passwd", "pwd")),
     # --- generic secret labels (battery v10) ---
+    # --- battery v11 reserve fixes ---
+    # Multi-word passphrase tail after 'is'/':' for ANY secret label
+    # (token is correct horse battery), not just password/passphrase.
+    # First word must not be prose/policy (required/the/authenticated);
+    # tail stops before a following key=value field or punctuation.
+    ("kv_secret", re.compile(r"(?im)(?<![A-Za-z0-9_.])[\"']?" + _LABEL + r"[\"']?\s*(?:\bis\b|:)\s*(?P<v>(?!(?:the|a|an|required|must|minimum|policy|authenticated|valid|invalid|expired|reset|changed|missing|present|provided|empty|enabled|disabled|development|production|staging|pending|unknown|none|null|true|false|yes|no)\b)[A-Za-z]{2,}(?: [A-Za-z]{2,}){2,})(?=\s+\w+=|\s*[.;,]|\s*$)"), _LABEL_TRIGGERS),
+    # Bracketed label: [password] value / (token) value / {secret}: value
+    ("kv_secret", re.compile(r"(?i)[\[({]\s*" + _LABEL + r"\s*[\])}]\s*[:=]?\s*" + _VALUE_ANY), _LABEL_TRIGGERS),
+    # Ambiguous bare labels (refresh/access/sid/csrf/private/signing/
+    # encryption/client_id/signature) redact ONLY secret-looking
+    # values (mixed case+digit, 8+): refresh=30, access=granted,
+    # signature=pending stay byte-identical.
+    ("kv_secret", re.compile(r"(?i)\b(?:refresh|access|sid|csrf|xsrf|private|signing|encryption|client[_-]?id|signature|session[_-]?key)\s*[:=]\s*[\"']?(?P<v>(?=[A-Za-z0-9._~+/=-]*\d)(?=[A-Za-z0-9._~+/=-]*[A-Z])(?=[A-Za-z0-9._~+/=-]*[a-z])[A-Za-z0-9._~+/=-]{8,})"), ("refresh", "access", "sid", "csrf", "private", "signing", "encryption", "client", "signature")),
+    # Leet / digit-suffixed password labels: passw0rd=, p@ssword=,
+    # password1=, password123= (config syntax only, prose-safe).
+    ("kv_secret", re.compile(r"(?i)\b(?:passw0rd|p@ssword|p@ssw0rd|password\d{1,4}|passwd\d{1,4})\s*[:=]\s*" + _VALUE_ANY), ("passw", "p@ss")),
+    # Double URL-encoded separator: password%253Dvalue
+    ("kv_secret", re.compile(r"(?i)(?<![A-Za-z0-9_.])[\"']?" + _LABEL + r"[\"']?\s*%253[da]\s*" + _VALUE_ANY), _LABEL_TRIGGERS),
     # Unclosed quoted value under a generic label: tail to end of line.
     ("kv_secret", re.compile(r"(?im)(?<![A-Za-z0-9_.])[\"']?" + _LABEL + r"[\"']?\s*[:=]\s*[\"'](?P<v>[^\"'\n]{4,})$"), _LABEL_TRIGGERS),
     # YAML block scalar under a generic label.
@@ -140,11 +158,15 @@ PATTERNS = [
     ("kv_secret", re.compile(r"(?is)(?<![A-Za-z0-9_.])[\"']?" + _LABEL + r"[\"']?\s*[:=]\s*(?:\"\"\"|''')(?P<v>.{4,}?)(?:\"\"\"|''')"), ('"""', "'''")),
     # YAML anchor/tag before a generic label's value.
     ("kv_secret", re.compile(r"(?i)(?<![A-Za-z0-9_.])[\"']?" + _LABEL + r"[\"']?\s*[:=]\s*(?:&\S+\s+|!!?\w+\s+)" + _VALUE), ("&", "!")),
-    # XML element named for a secret: <db_password>value</db_password>.
+    # XML element named for a secret: <db_password>value</db_password>,
+    # including a CDATA body: <password><![CDATA[value]]></password>.
+    ("kv_secret", re.compile(r"(?i)<" + _LABEL + r"\s*><!\[CDATA\[(?P<v>.{4,}?)\]\]>"), ("<",)),
     ("kv_secret", re.compile(r"(?i)<" + _LABEL + r"\s*>(?P<v>[^<]{4,})</"), ("<",)),
     # Array of secrets under a generic label: passwords=["...", "..."]
     # redacts the whole bracket body, not just the first element.
     ("kv_secret", re.compile(r"(?i)(?<![A-Za-z0-9_.])[\"']?" + _LABEL + r"[\"']?\s*[:=]\s*\[(?P<v>[^\]]{4,})\]"), _LABEL_TRIGGERS),
+    # TOML inline table: password = { value = "..." }.
+    ("kv_secret", re.compile(r"(?i)(?<![A-Za-z0-9_.])[\"']?" + _LABEL + r"[\"']?\s*=\s*\{\s*value\s*=\s*[\"'](?P<v>[^\"']{4,})[\"']"), _LABEL_TRIGGERS),
     # Main generic form: label (=|:|is) value, quoted or bare.
     ("kv_secret", re.compile(r"(?i)(?<![A-Za-z0-9_.])[\"']?" + _LABEL + r"[\"']?\s*(?:[:=]|%3[da]|\bis\b)\s*" + _VALUE_ANY), _LABEL_TRIGGERS),
     # Space/newline-separated generic label (ENV/netrc/properties):
@@ -176,6 +198,10 @@ PATTERNS = [
     ("pin_code", re.compile(r"(?i)\bpin(?:\s+code)?\s*(?:is|:|=)\s*(?P<v>\d{4,8})\b"), ("pin",)),
     ("recovery_code", re.compile(r"(?i)\brecovery\s+code\s*[:=#]?\s*(?P<v>[A-Z0-9]{4}(?:-[A-Z0-9]{4}){2,})"), ("recovery code",)),
     ("coordinates", re.compile(r"(?i)\b(?:coordinates|gps|geolocation)\s*[:=]\s*(?P<v>-?\d{1,3}\.\d{3,}\s*,\s*-?\d{1,3}\.\d{3,})"), ("coordinates", "gps", "geolocation")),
+    # Labelled lat/lon pair: lat: 33.7490, lon: -84.3880 (either order,
+    # lat/latitude + lon/lng/longitude). The pair is the location.
+    ("coordinates", re.compile(r"(?i)\b(?:lat|latitude)\s*[:=]\s*(?P<v>-?\d{1,2}\.\d{3,}\s*[,;]\s*(?:lon|lng|longitude)\s*[:=]\s*-?\d{1,3}\.\d{3,})"), ("lat",)),
+    ("coordinates", re.compile(r"(?i)\b(?:lon|lng|longitude)\s*[:=]\s*(?P<v>-?\d{1,3}\.\d{3,}\s*[,;]\s*(?:lat|latitude)\s*[:=]\s*-?\d{1,2}\.\d{3,})"), ("lon", "lng", "longitude")),
     ("home_address", re.compile(r"(?i)\b(?:home|mailing|street|postal)\s+address\s*[:=]\s*(?P<v>[^\n]{8,})"), ("home address", "mailing address", "street address", "postal address")),
     ("dob", re.compile(r"(?i)\b(?:dob|date[_ ]of[_ ]birth)\s*[:=]?\s*(?P<v>(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2},?\s+\d{4}|\d{1,2}[- ](?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[- ]\d{4})"), ("dob", "birth")),
     ("email", re.compile(r"\b[A-Za-z0-9._%+-]+\s*(?:\[at\]|\(at\)|\{at\})\s*[A-Za-z0-9.-]+\s*(?:\[dot\]|\(dot\)|\{dot\}|\.)\s*[A-Za-z]{2,}\b", re.I), ("[at]", "(at)", "{at}")),
@@ -224,6 +250,8 @@ PATTERNS = [
     ("kv_secret", re.compile(r"(?i)[\"']?(?:" + _GENERIC_KEYS + r")\b[\"']?\s*(?:[:=]|%3[da])\s*"
                              r"""(?:"(?P<v1>(?:\\.|[^"\\]){8,})"|'(?P<v2>[^']{8,})'|["']?(?P<v3>[^\s"',;}\]]{8,}))"""), ("token", "session", "cookie", "authorization", "credential")),
     ("xml_secret", re.compile(r"(?i)<(?:" + _STRONG_KEYS + r")\s*>(?P<v>[^<]{4,})</"), ("<",)),
+    ("url_credential", re.compile(r"://[^/\s:@]*:(?P<v>[^/\s?#]{3,})@(?=(?:[^/\s@]+\.[^/\s@]+|[^/\s@]+:\d+|localhost)(?:[/\s?#]|$))"), ("://",)),
+    ("url_credential", re.compile(r"://[^/\s:@]*:(?P<v>[^/\s?#]*@[^/\s?#]+)@(?=[A-Za-z0-9.-]+(?::\d+)?/)"), ("://",)),
     ("url_credential", re.compile(r"://[^/\s:@]*:(?P<v>[^/\s@]{3,})@"), ("://",)),
     # Token-only userinfo (git clone https://<token>@host/...): long
     # and digit/symbol-bearing, so https://bob@example.com/ profiles stay.
@@ -236,6 +264,8 @@ PATTERNS = [
     ("phone", re.compile(r"(?i)\b(?:phone|tel|mobile|cell)(?:\s+number)?\s*(?:[:=]|is)\s*(?P<v>\+?1?\d{10})\b"), ("phone", "tel", "mobile", "cell")),
     ("phone", re.compile(r"(?<!\d)(?:\+?1[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}(?!\d)"), "digit"),
     ("phone", re.compile(r"(?<!\d)\+\d{1,3}[\s.-]\d{2,4}[\s.-]\d{3,4}[\s.-]\d{4}(?!\d)"), "+"),
+    # International two-group form: +91 98765 43210, +61 412 345 678.
+    ("phone", re.compile(r"(?<!\d)\+\d{1,3}[\s.-]\d{4,5}[\s.-]\d{4,5}(?!\d)"), "+"),
     ("ipv6", re.compile(r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![0-9A-Fa-f:])"), ":"),
     ("ipv4", re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b"), "digit"),
 ]
@@ -414,8 +444,8 @@ def _encoded_candidates(norm, index, ends, depth):
     # decode to binary and stay.
     # Line-anchored and length-bounded: an unbounded {40,} here is
     # quadratic on a multi-MB single-line blob with no newline.
-    for m in re.finditer(r"(?m)^[ \t]*(?:[A-Za-z0-9+/]{40,120}={0,2}\r?\n){1,}"
-                         r"[ \t]*[A-Za-z0-9+/]{8,120}={0,2}", norm):
+    for m in re.finditer(r"(?<![A-Za-z0-9+/=])(?:[A-Za-z0-9+/]{12,120}={0,2}\r?\n){1,}"
+                         r"[ \t]*[A-Za-z0-9+/]{4,120}={0,2}", norm):
         blob = re.sub(r"\s", "", m.group())
         if len(blob) > 2 * 1024 * 1024:
             continue
@@ -511,6 +541,9 @@ _CODE_PREFIX = {"auth", "otp", "security", "verification", "recovery",
 def _label_segments(label):
     parts = []
     for chunk in re.split(r"[_\-.\s]+", label):
+        if re.fullmatch(r"[A-Z0-9]+s", chunk):
+            parts.append(chunk.lower())  # DB_PASSWORDs, not passwor+ds
+            continue
         # camelCase / PascalCase split: masterKey -> master, Key
         parts.extend(p.lower() for p in re.findall(
             r"[A-Z]+(?![a-z])|[A-Z][a-z0-9]*|[a-z0-9]+", chunk) if p)
@@ -533,7 +566,8 @@ def _secret_label(label):
         return False
     if segments[-1] in _LABEL_META_SUFFIX and len(segments) > 1:
         return False
-    if any(s in _LABEL_KEYWORDS for s in segments):
+    if any(s in _LABEL_KEYWORDS or s.rstrip("s") in _LABEL_KEYWORDS
+           for s in segments):
         return True
     if "code" in segments and any(s in _CODE_PREFIX for s in segments):
         return True
@@ -576,10 +610,13 @@ def find_redactions(text, _depth=0):
                     digits = re.sub(r"\D", "", value)
                     if not (13 <= len(digits) <= 19 and luhn_ok(digits)):
                         continue
-                if re.match(r"\[?REDACTED\d*:", value):
+                if re.match(r"[\[\"' ]*REDACTED\d*:", value):
                     continue  # idempotent: never re-redact our own placeholders
                 label = m.group("label") if "label" in rx.groupindex \
                     else None
+                if label is not None and " " in value and \
+                        set(_label_segments(label)) <= {"cookie"}:
+                    continue  # "cookie: chocolate chip recipe" is prose
                 if label is not None and not _secret_label(label):
                     continue  # monkey=, author=, token_count=, public_key=
                 if typ == "kv_secret" and re.search(
@@ -593,7 +630,8 @@ def find_redactions(text, _depth=0):
                     # "password reset..." prose stays.
                     keypart = norm[m.start():start].lower()
                     if not re.search(r"[:=]|\bis\b", keypart) and \
-                            len(_label_segments(label)) < 2:
+                            len(_label_segments(label)) < 2 and \
+                            len(value) < 14:
                         continue
                 if label is not None and len(value) < 4:
                     # Short values only in config syntax (password=ab1)
@@ -904,7 +942,7 @@ def main(argv=None):
   proofline.py verify - r.json < safe.log
 
 Exit codes: 0 ok, 1 verification/input failure, 2 usage error.""")
-    p.add_argument("--version", action="version", version="proofline 1.3")
+    p.add_argument("--version", action="version", version="proofline 1.6")
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser(
         "redact", help="redact a log file (or stdin with -)",

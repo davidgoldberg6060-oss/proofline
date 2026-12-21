@@ -8,7 +8,7 @@ and a SHA-256 of the removed value — never the value itself. Anyone
 can verify the receipt against the redacted log and confirm neither
 was altered after the fact. Redaction you can audit.
 
-**[Live demo](demo.html)** · **3,797 tests** · Test: `python3 -m unittest discover -s tests -v`
+**[Live demo](demo.html)** · **15,175 tests** · Test: `python3 -m unittest discover -s tests -v`
 
 **Discipline:** Precision (Code Olympics Winter Championship, Dec 18–21, 2026)
 **Team:** bored penguien — Treyvon Pattillo (solo)
@@ -38,10 +38,13 @@ tracebacks, ever.
 python3 -m unittest discover -s tests -v
 ```
 
-3,797 tests: unit, ten hostile-input batteries (battery 10 alone is
-3,620 generated matrix cases: secret label x separator x value shape,
-config format x label, PII variants, false-positive corpus, receipt
-tamper variants), and seeded property / mutation fuzzing. Every claim in this README is backed by a test named
+15,175 tests: unit, thirteen hostile-input batteries (battery 10
+is 3,620 generated matrix cases, battery 11 adds 2,675 format/label
+cases, battery 12 adds 5,250, and battery 13 adds 3,453: encoded
+layers, unicode smuggling, log formats, credential URIs, CLI forms,
+international PII, receipt forgery, provider shapes, false-positive
+prose and performance traps), and seeded property / mutation
+fuzzing. Every claim in this README is backed by a test named
 in the edge-case table below.
 
 ## CLI reference
@@ -199,6 +202,9 @@ proofline.py --help | redact --help | verify --help | --version
 | Prose vs config | `session: authenticated`, `Bearer instruments`, profile URLs kept; `session=authenticated`, real Bearer tokens redacted | test_hostile9 |
 | Receipt order / symlink clobber | Swapped placeholders and unknown entry types fail verify; output symlink to input refused, input untouched | test_hostile9 |
 | Generic labels / matrix | 75 secret labels x 5 separators x 6 value shapes, 33 config formats x 12 labels, PII + false-positive + tamper matrices; lookalikes (`monkey=`, `author=`) and metadata (`token_count=`) kept, IBAN trailing-word swallow fixed | test_hostile10 |
+| Format matrix / tails | 40 formats x 20 labels x 3 values (URL query/fragment, headers, JSON nested/array, env, connection strings incl. `@` in URL password, CLI, XML, YAML/TOML/INI, bracket labels, double-encoded separators, base64/hex labelled); multi-word tail after `is`/`:` for any secret label; ambiguous labels (`refresh=`, `access=`, `sid=`) redact only secret-looking values; leet labels (`passw0rd=`); array-placeholder idempotence | test_hostile11 |
+| Expanded matrix past 10k | Battery 12: 5,250 generated cases (format/label/value + label/separator/value matrices, PII variants, metadata/prose/normal-log false positives, 228 receipt-tamper mutations, 200 multi-secret lines); each case asserts gone/kept + receipt verifies + idempotent | test_hostile12 |
+| Encoded/unicode/log/CLI matrix | Battery 13: 3,453 cases (base64/hex/double/URL/MIME-wrapped labelled secrets, zero-width/homoglyph/fullwidth labels, syslog/apache/logfmt/CEF/GELF, credential URIs, CLI forms, intl phones, lat/lon pairs, IPv6, receipt forgery, provider shapes, performance traps); XML CDATA, GELF `_label`, TOML inline-table and narrow-wrapped base64 leaks fixed; MACs/normal logs kept | test_hostile13 |
 | Judge CLI | `--help` examples/exit codes, stderr failures naming the file, same-path clobber refused, stdin/stdout piping | test_hostile7 |
 
 ## Known limitations (deliberate tradeoffs)
